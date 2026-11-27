@@ -2,6 +2,12 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag for a GitHub Release, e.g. v1.0.0. Empty = build artifact only'
+        required: false
+        default: ''
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,3 +38,28 @@ jobs:
           name: ssq-linux-x86_64
           path: target/release/ssq
           if-no-files-found: error
+  release:
+    name: publish GitHub release
+    if: github.event.inputs.tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifacts@v4
+        with:
+          path: dist
+
+      - name: Flatten binaries
+        run: |
+          find dist -mindepth 2 -type f -exec mv {} dist/ \;
+          chmod +x dist/*
+          ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag }}
+          files: dist/*
+          make_latest: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true

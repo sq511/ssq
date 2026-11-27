@@ -1,0 +1,22 @@
+[package]
+name = "ssq"
+version = "1.0.0"
+edition = "2024"
+description = "Transparent file encryption in git"
+
+[dependencies]
+sequoia-openpgp = { version = "2.4.2", default-features = false, features = ["crypto-rust", "compression", "allow-experimental-crypto", "allow-variable-time-crypto"] }
+sequoia-keystore = "0.7.2"
+sequoia-keystore-softkeys = "0.7.3"
+sequoia-cert-store = { version = "0.7.6", default-features = false }
+sequoia-ipc = "0.36.1"
+rand = "0.9"
+aes-gcm-siv = "0.12.1"
+blake3 = "1.8.7"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -47,7 +47,7 @@ pub fn init(args: &[String]) -> Result<i32, AppError> {
 }
 
 pub fn help_unlock() -> String {
-    "Usage: ssq unlock\n   or: ssq unlock KEY_FILE ...\n".to_string()
+    "Usage: ssq unlock [OPTIONS]\n   or: ssq unlock KEY_FILE ...\n\n    --passphrase-file FILE    Read the passphrase for the secret key from FILE\n".to_string()
 }
 
 /// True if this repository was created by the original git-crypt
@@ -70,6 +70,29 @@ fn is_old_git_crypt_repo() -> bool {
 }
 
 pub fn unlock(args: &[String]) -> Result<i32, AppError> {
+    // 0. Parse options
+    let defs = [
+        OptionDef { name: "--passphrase-file", canonical: "passphrase-file", takes_value: true },
+    ];
+    let (argi, options) = parse_options(args, &defs)?;
+    let args = &args[argi..];
+    let passphrase_file = options.value("passphrase-file");
+
+    if passphrase_file.is_some() && !args.is_empty() {
+        eprintln!("Error: --passphrase-file cannot be used together with key file arguments");
+        return Ok(2);
+    }
+    let passphrase: Option<String> = match passphrase_file {
+        Some(file) => {
+            let contents = std::fs::read_to_string(file).map_err(|e| {
+                AppError::Error(format!("{}: unable to read passphrase file: {}", file, e))
+            })?;
+            // Like gpg --passphrase-file: only the first line is used.
+            Some(contents.lines().next().unwrap_or("").to_string())
+        }
+        None => None,
+    };
+
     // 1. Make sure working directory is clean (ignoring untracked files)
     let status_output = get_git_status()?;
     if !status_output.is_empty() {
@@ -113,7 +136,13 @@ pub fn unlock(args: &[String]) -> Result<i32, AppError> {
         let mut store = Store::open()?;
         let secret_keys = store.list_secret_keys()?;
         let mut key_file = KeyFile::new();
-        if !decrypt_repo_key(&mut key_file, &secret_keys, &repo_keys_path, &mut store)? {
+        if !decrypt_repo_key(
+            &mut key_file,
+            &secret_keys,
+            &repo_keys_path,
+            &mut store,
+            passphrase.as_deref(),
+        )? {
             if is_old_git_crypt_repo() {
                 eprintln!("Error: this repository was created by git-crypt, whose file format");
                 eprintln!("is not compatible with ssq.  Initialize a new repository with");

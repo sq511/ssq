@@ -107,11 +107,15 @@ pub(crate) fn encrypt_repo_key(
 
 /// Tries to decrypt `.ssq/keys/<version>/<FPR>.gpg` with every secret
 /// key in the keystore, loading the first key file that decrypts.
+///
+/// If `passphrase` is given, keys that cannot be decrypted because
+/// they are password-protected are unlocked with it and retried.
 pub(crate) fn decrypt_repo_key(
     key_file: &mut KeyFile,
     secret_keys: &[sequoia_openpgp::Fingerprint],
     keys_path: &str,
     store: &mut Store,
+    passphrase: Option<&str>,
 ) -> Result<bool, AppError> {
     let mut gpg_error: Option<AppError> = None;
 
@@ -120,7 +124,7 @@ pub(crate) fn decrypt_repo_key(
         if !std::path::Path::new(&path).exists() {
             continue;
         }
-        let decrypted_contents = match store.decrypt_from_file(&path) {
+        let decrypted_contents = match store.decrypt_from_file_with_passphrase(&path, passphrase) {
             Ok(c) => c,
             Err(e) => {
                 gpg_error = Some(e);
@@ -137,4 +141,123 @@ pub(crate) fn decrypt_repo_key(
         return Err(e);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::KeyFile;
+    use sequoia_openpgp::cert::{CertBuilder, CipherSuite};
+    use sequoia_openpgp::crypto::Password;
+    use sequoia_openpgp::policy::StandardPolicy;
+    use sequoia_openpgp::serialize::stream::{Encryptor, LiteralWriter, Message};
+    use sequoia_openpgp::serialize::Serialize;
+    use sequoia_openpgp::types::KeyFlags;
+    use std::io::Write;
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("ssq-test-{}-{}-{}", tag, std::process::id(), nanos))
+    }
+
+    /// A passphrase-protected secret key must be unlockable via
+    /// `decrypt_repo_key` when a passphrase is supplied, and must
+    /// fail without one.
+    #[test]
+    fn unlock_with_passphrase() -> Result<(), String> {
+        // Isolate the Sequoia home for this test.  Safety: this test
+        // is the only user of SEQUOIA_HOME in this process, and it is
+        // set before any keystore is opened.
+        let home = unique_tmp_dir("keystore");
+        let softkeys_dir = home.join("data/keystore/softkeys");
+        let certs_dir = home.join("data/pgp.cert.d");
+        std::fs::create_dir_all(&softkeys_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&certs_dir).map_err(|e| e.to_string())?;
+        unsafe { std::env::set_var("SEQUOIA_HOME", &home) };
+
+        // Generate a passphrase-protected secret key and install it
+        // in the softkeys backend, as `sq key import` would.
+        let (cert, _sig) = CertBuilder::new()
+            .set_cipher_suite(CipherSuite::Cv25519)
+            .set_password(Some(Password::from("sekrit".to_string())))
+            .add_subkey(KeyFlags::empty().set_storage_encryption(), None, None)
+            .add_userid("alice@example.com")
+            .generate()
+            .map_err(|e| e.to_string())?;
+        let fpr = cert.fingerprint();
+        let mut tsk = std::fs::File::create(softkeys_dir.join(format!("{}.pgp", fpr)))
+            .map_err(|e| e.to_string())?;
+        cert.as_tsk()
+            .serialize(&mut tsk)
+            .map_err(|e| e.to_string())?;
+
+        // A symmetric repo key, encrypted to alice's public key, as
+        // `add-gpg-user` would write it under `.ssq/keys/1/`.
+        let mut repo_key = KeyFile::new();
+        repo_key.generate();
+        let key_data = repo_key.store_to_string().map_err(|e| format!("{:?}", e))?;
+
+        let policy = StandardPolicy::new();
+        let recipients = cert
+            .keys()
+            .with_policy(&policy, None)
+            .supported()
+            .alive()
+            .revoked(false)
+            .for_storage_encryption();
+        let mut sink = Vec::new();
+        let message = Message::new(&mut sink);
+        let message = Encryptor::for_recipients(message, recipients)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut message = LiteralWriter::new(message)
+            .build()
+            .map_err(|e| e.to_string())?;
+        message.write_all(&key_data).map_err(|e| e.to_string())?;
+        message.finalize().map_err(|e| e.to_string())?;
+
+        let keys_dir = home.join("keys");
+        let keys_path = keys_dir.join("1");
+        std::fs::create_dir_all(&keys_path).map_err(|e| e.to_string())?;
+        std::fs::write(keys_path.join(format!("{}.gpg", fpr)), &sink)
+            .map_err(|e| e.to_string())?;
+
+        let mut store = Store::open().map_err(|e| format!("{:?}", e))?;
+        let secret_keys = store.list_secret_keys().map_err(|e| format!("{:?}", e))?;
+        // The keystore holds the primary key and the encryption
+        // subkey; the repo key file is named after the certificate
+        // fingerprint.
+        assert!(secret_keys.contains(&fpr), "secret key not found in keystore");
+
+        // Without the passphrase the password-protected key cannot be
+        // decrypted.
+        let mut kf = KeyFile::new();
+        let r = decrypt_repo_key(
+            &mut kf,
+            &secret_keys,
+            &keys_dir.to_str().unwrap(),
+            &mut store,
+            None,
+        );
+        assert!(r.is_err(), "decrypt without passphrase should fail");
+
+        // With the passphrase the repo key is recovered.
+        let mut kf = KeyFile::new();
+        let r = decrypt_repo_key(
+            &mut kf,
+            &secret_keys,
+            &keys_dir.to_str().unwrap(),
+            &mut store,
+            Some("sekrit"),
+        )
+        .map_err(|e| format!("{:?}", e))?;
+        assert!(r, "decrypt with passphrase should succeed");
+        assert_eq!(kf.master_key(), repo_key.master_key());
+
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
 }

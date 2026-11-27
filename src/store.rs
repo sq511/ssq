@@ -14,6 +14,7 @@ use sequoia_keystore::sequoia_ipc::IPCPolicy;
 use sequoia_keystore::{Context, Keystore};
 use sequoia_openpgp as openpgp;
 use openpgp::cert::Cert;
+use openpgp::crypto::Password;
 use openpgp::packet::{Packet, PKESK};
 use openpgp::parse::{Parse, PacketParser, PacketParserResult};
 use openpgp::policy::StandardPolicy;
@@ -178,17 +179,80 @@ impl Store {
         Ok(())
     }
 
-    /// Decrypts the OpenPGP message in `filename` using a secret key
-    /// from the keystore, returning the plaintext.
-    pub fn decrypt_from_file(&mut self, filename: &str) -> Result<Vec<u8>, AppError> {
+    /// Unlocks the secret keys that are recipients of any of the
+    /// given PKESKs with `passphrase`.
+    ///
+    /// Keys imported into the softkeys backend keep their original
+    /// protection: if the OpenPGP key is password-protected,
+    /// `Keystore::decrypt` cannot use it (the server reports it as
+    /// inaccessible).  Unlock the recipients first, then retry
+    /// decryption.  Errors are ignored unless no key could be
+    /// unlocked at all, since the passphrase may not match keys of
+    /// other certificates in the keystore.
+    fn unlock_pkesk_recipients(
+        &mut self,
+        pkesks: &[PKESK],
+        passphrase: &str,
+    ) -> Result<(), AppError> {
+        let password = Password::from(passphrase.to_string());
+        let mut last_error: Option<AppError> = None;
+        let mut unlocked_any = false;
+        for pkesk in pkesks {
+            let Some(recipient) = pkesk.recipient() else {
+                continue;
+            };
+            let (keys, _) = match self.keystore.find_keys(&[recipient.clone()]) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_error = Some(AppError::GpgError(format!(
+                        "cannot find key {}: {}",
+                        recipient, e
+                    )));
+                    continue;
+                }
+            };
+            for mut key in keys {
+                match key.unlock(password.clone()) {
+                    Ok(()) => unlocked_any = true,
+                    Err(e) => {
+                        last_error = Some(AppError::GpgError(format!(
+                            "cannot unlock {}: {}",
+                            recipient, e
+                        )));
+                    }
+                }
+            }
+        }
+        if unlocked_any || last_error.is_none() {
+            Ok(())
+        } else {
+            Err(last_error.unwrap())
+        }
+    }
+
+    /// Decrypts the OpenPGP message in `filename` like
+    /// [`decrypt_from_file`](Self::decrypt_from_file), but if the
+    /// first attempt fails and `passphrase` is given, unlocks the
+    /// recipient keys with it and retries.
+    pub fn decrypt_from_file_with_passphrase(
+        &mut self,
+        filename: &str,
+        passphrase: Option<&str>,
+    ) -> Result<Vec<u8>, AppError> {
         let data = std::fs::read(filename)
             .map_err(|e| AppError::GpgError(format!("cannot read {}: {}", filename, e)))?;
-        self.decrypt(&data)
+        self.decrypt_with_passphrase(&data, passphrase)
     }
 
     /// Decrypts an OpenPGP message using a secret key from the
-    /// keystore, returning the plaintext.
-    pub fn decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, AppError> {
+    /// keystore, but if no key can decrypt it and `passphrase` is
+    /// given, the recipient keys are unlocked with it and decryption
+    /// is retried.
+    pub fn decrypt_with_passphrase(
+        &mut self,
+        data: &[u8],
+        passphrase: Option<&str>,
+    ) -> Result<Vec<u8>, AppError> {
         // First pass: collect all PKESK packets.  These precede the
         // SEIPD packet, so stop recursing once we reach it.
         let mut ppr = PacketParser::from_bytes(data)
@@ -207,10 +271,20 @@ impl Store {
         }
 
         // Ask the keystore to decrypt a PKESK.
-        let (_idx, _fpr, algo, session_key) = self
-            .keystore
-            .decrypt(&pkesks)
-            .map_err(|e| AppError::GpgError(format!("cannot decrypt: {}", e)))?;
+        let (_idx, _fpr, algo, session_key) = match self.keystore.decrypt(&pkesks) {
+            Ok(r) => r,
+            Err(e) => match passphrase {
+                Some(passphrase) => {
+                    self.unlock_pkesk_recipients(&pkesks, passphrase)?;
+                    self.keystore
+                        .decrypt(&pkesks)
+                        .map_err(|e| AppError::GpgError(format!("cannot decrypt: {}", e)))?
+                }
+                None => {
+                    return Err(AppError::GpgError(format!("cannot decrypt: {}", e)));
+                }
+            },
+        };
 
         // Second pass: decrypt the SEIPD packet with the session key
         // and extract the literal data.

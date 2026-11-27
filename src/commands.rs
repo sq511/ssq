@@ -20,6 +20,7 @@ use crate::git::get_internal_key_path;
 use crate::key::{KeyFile, KeyFileError};
 use crate::parse_options::OptionError;
 
+#[derive(Debug)]
 pub enum AppError {
     Error(String),
     GpgError(String),

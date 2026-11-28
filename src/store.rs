@@ -91,8 +91,9 @@ impl Store {
     /// search query (email address, fingerprint, key id, or user id).
     pub fn lookup_key(&self, query: &str) -> Result<Vec<Fingerprint>, AppError> {
         let q = query.strip_prefix("0x").unwrap_or(query);
-        // Fingerprint (40 hex digits) or key id (16 hex digits)?
-        if q.len() == 40 && q.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Fingerprint (40 hex digits for v4 keys, 64 for v6/RFC 9580
+        // keys) or key id (16 hex digits)?
+        if (q.len() == 40 || q.len() == 64) && q.chars().all(|c| c.is_ascii_hexdigit()) {
             if let Ok(fpr) = q.parse::<Fingerprint>() {
                 if let Ok(cert) = self.cert_store.lookup_by_cert_fpr(&fpr) {
                     return Ok(vec![cert.fingerprint()]);

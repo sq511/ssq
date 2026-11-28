@@ -42,7 +42,9 @@ pub fn add_gpg_user(args: &[String]) -> Result<i32, AppError> {
             eprintln!("Error: more than one public key matches '{}' - please be more specific", user_id);
             return Ok(1);
         }
-        let is_full_fingerprint = user_id.starts_with("0x") && user_id.len() == 42;
+        // A full fingerprint is 40 hex digits (v4) or 64 (v6/RFC 9580).
+        let is_full_fingerprint =
+            user_id.starts_with("0x") && (user_id.len() == 42 || user_id.len() == 66);
         collab_keys.push((keys[0].to_string(), trusted || is_full_fingerprint));
     }
 

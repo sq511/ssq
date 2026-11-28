@@ -147,13 +147,21 @@ pub(crate) fn decrypt_repo_key(
 mod tests {
     use super::*;
     use crate::key::KeyFile;
+    use sequoia_cert_store::{CertStore, LazyCert, StoreUpdate};
     use sequoia_openpgp::cert::{CertBuilder, CipherSuite};
     use sequoia_openpgp::crypto::Password;
     use sequoia_openpgp::policy::StandardPolicy;
     use sequoia_openpgp::serialize::stream::{Encryptor, LiteralWriter, Message};
     use sequoia_openpgp::serialize::Serialize;
     use sequoia_openpgp::types::KeyFlags;
+    use sequoia_openpgp::types::PublicKeyAlgorithm;
+    use sequoia_openpgp::Profile;
     use std::io::Write;
+    use std::sync::Arc;
+
+    /// Serializes the tests that set the process-global
+    /// `SEQUOIA_HOME` variable.
+    static SEQUOIA_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -168,9 +176,10 @@ mod tests {
     /// fail without one.
     #[test]
     fn unlock_with_passphrase() -> Result<(), String> {
-        // Isolate the Sequoia home for this test.  Safety: this test
-        // is the only user of SEQUOIA_HOME in this process, and it is
-        // set before any keystore is opened.
+        let _guard = SEQUOIA_HOME_LOCK.lock().unwrap();
+
+        // Isolate the Sequoia home for this test (see
+        // SEQUOIA_HOME_LOCK).
         let home = unique_tmp_dir("keystore");
         let softkeys_dir = home.join("data/keystore/softkeys");
         let certs_dir = home.join("data/pgp.cert.d");
@@ -256,6 +265,175 @@ mod tests {
         .map_err(|e| format!("{:?}", e))?;
         assert!(r, "decrypt with passphrase should succeed");
         assert_eq!(kf.master_key(), repo_key.master_key());
+
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// An RFC 9580 (v6) key with an ML-KEM-1024/X448 encryption
+    /// subkey and a passphrase must work end to end: the repo key is
+    /// encrypted to the ML-KEM subkey (via ssq's own encryption
+    /// path) and recovered through `decrypt_repo_key` with the
+    /// passphrase.
+    #[test]
+    fn unlock_with_passphrase_rfc9580() -> Result<(), String> {
+        let _guard = SEQUOIA_HOME_LOCK.lock().unwrap();
+
+        let home = unique_tmp_dir("keystore-rfc9580");
+        let softkeys_dir = home.join("data/keystore/softkeys");
+        let certs_dir = home.join("data/pgp.cert.d");
+        std::fs::create_dir_all(&softkeys_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&certs_dir).map_err(|e| e.to_string())?;
+        unsafe { std::env::set_var("SEQUOIA_HOME", &home) };
+
+        // RFC 9580 cipher suite: ML-DSA-87/Ed448 primary key and an
+        // ML-KEM-1024/X448 encryption subkey.  ML-DSA/ML-KEM keys
+        // only exist in the v6 (RFC 9580) format.
+        let (cert, _sig) = CertBuilder::new()
+            .set_profile(Profile::RFC9580)
+            .map_err(|e| e.to_string())?
+            .set_cipher_suite(CipherSuite::MLDSA87_Ed448)
+            .set_password(Some(Password::from("sekrit".to_string())))
+            .add_subkey(KeyFlags::empty().set_storage_encryption(), None, None)
+            .add_userid("alice@example.com")
+            .generate()
+            .map_err(|e| e.to_string())?;
+
+        // The storage-encryption key must be an ML-KEM-1024/X448 key.
+        let policy = StandardPolicy::new();
+        let enc_keys: Vec<_> = cert
+            .keys()
+            .with_policy(&policy, None)
+            .supported()
+            .alive()
+            .revoked(false)
+            .for_storage_encryption()
+            .collect();
+        assert_eq!(enc_keys.len(), 1, "expected exactly one encryption subkey");
+        assert_eq!(
+            enc_keys[0].key().pk_algo(),
+            PublicKeyAlgorithm::MLKEM1024_X448,
+            "unexpected encryption algorithm"
+        );
+
+        let fpr = cert.fingerprint();
+
+        // Install the secret key in the softkeys backend, as `sq key
+        // import` would, and the certificate in the cert store.
+        let mut tsk = std::fs::File::create(softkeys_dir.join(format!("{}.pgp", fpr)))
+            .map_err(|e| e.to_string())?;
+        cert.as_tsk().serialize(&mut tsk).map_err(|e| e.to_string())?;
+        let mut cert_store = CertStore::open(&certs_dir).map_err(|e| e.to_string())?;
+        cert_store
+            .certd_mut()
+            .ok_or_else(|| "no certd backend".to_string())?
+            .update(Arc::new(LazyCert::from_cert(cert)))
+            .map_err(|e| e.to_string())?;
+        cert_store.flush().map_err(|e| e.to_string())?;
+
+        // A symmetric repo key, encrypted to the RFC 9580 key, as
+        // `add-gpg-user` would write it under `.ssq/keys/1/`.
+        let mut repo_key = KeyFile::new();
+        repo_key.generate();
+        let key_data = repo_key.store_to_string().map_err(|e| format!("{:?}", e))?;
+
+        let keys_dir = home.join("keys");
+        let keys_path = keys_dir.join("1");
+        std::fs::create_dir_all(&keys_path).map_err(|e| e.to_string())?;
+
+        let mut store = Store::open().map_err(|e| format!("{:?}", e))?;
+        store
+            .encrypt_to_file(
+                &keys_path.join(format!("{}.gpg", fpr)).to_string_lossy(),
+                &fpr,
+                &key_data,
+            )
+            .map_err(|e| format!("{:?}", e))?;
+
+        let secret_keys = store.list_secret_keys().map_err(|e| format!("{:?}", e))?;
+        assert!(secret_keys.contains(&fpr), "secret key not found in keystore");
+
+        // Without the passphrase the password-protected key cannot be
+        // decrypted.
+        let mut kf = KeyFile::new();
+        let r = decrypt_repo_key(
+            &mut kf,
+            &secret_keys,
+            &keys_dir.to_str().unwrap(),
+            &mut store,
+            None,
+        );
+        assert!(r.is_err(), "decrypt without passphrase should fail");
+
+        // With the passphrase the repo key is recovered.
+        let mut kf = KeyFile::new();
+        let r = decrypt_repo_key(
+            &mut kf,
+            &secret_keys,
+            &keys_dir.to_str().unwrap(),
+            &mut store,
+            Some("sekrit"),
+        )
+        .map_err(|e| format!("{:?}", e))?;
+        assert!(r, "decrypt with passphrase should succeed");
+        assert_eq!(kf.master_key(), repo_key.master_key());
+
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// `lookup_key` must resolve a full RFC 9580 (v6) fingerprint
+    /// (64 hex digits), with and without the `0x` prefix, and by key
+    /// id.
+    #[test]
+    fn lookup_key_rfc9580_fingerprint() -> Result<(), String> {
+        let _guard = SEQUOIA_HOME_LOCK.lock().unwrap();
+
+        let home = unique_tmp_dir("lookup-rfc9580");
+        let certs_dir = home.join("data/pgp.cert.d");
+        std::fs::create_dir_all(&certs_dir).map_err(|e| e.to_string())?;
+        unsafe { std::env::set_var("SEQUOIA_HOME", &home) };
+
+        let (cert, _sig) = CertBuilder::new()
+            .set_profile(Profile::RFC9580)
+            .map_err(|e| e.to_string())?
+            .set_cipher_suite(CipherSuite::MLDSA87_Ed448)
+            .add_userid("alice@example.com")
+            .generate()
+            .map_err(|e| e.to_string())?;
+        let fpr = cert.fingerprint();
+
+        let mut cert_store = CertStore::open(&certs_dir).map_err(|e| e.to_string())?;
+        cert_store
+            .certd_mut()
+            .ok_or_else(|| "no certd backend".to_string())?
+            .update(Arc::new(LazyCert::from_cert(cert)))
+            .map_err(|e| e.to_string())?;
+        cert_store.flush().map_err(|e| e.to_string())?;
+
+        let store = Store::open().map_err(|e| format!("{:?}", e))?;
+        let hex = fpr.to_string();
+        assert_eq!(hex.len(), 64, "v6 fingerprints are 64 hex digits");
+        assert_eq!(
+            store.lookup_key(&hex).map_err(|e| format!("{:?}", e))?,
+            vec![fpr.clone()],
+            "lookup by bare fingerprint"
+        );
+        assert_eq!(
+            store
+                .lookup_key(&format!("0x{}", hex))
+                .map_err(|e| format!("{:?}", e))?,
+            vec![fpr.clone()],
+            "lookup by 0x-prefixed fingerprint"
+        );
+        // A key id resolves too.  For v6 keys the key id is the
+        // high-order 64 bits of the fingerprint (RFC 9580 §5.5.4),
+        // unlike v4 keys, where it is the low-order 64 bits.
+        let keyid = &hex[..16];
+        assert!(
+            store.lookup_key(keyid).map_err(|e| format!("{:?}", e))?.contains(&fpr),
+            "lookup by key id"
+        );
 
         std::fs::remove_dir_all(&home).ok();
         Ok(())

@@ -47,7 +47,18 @@ pub fn init(args: &[String]) -> Result<i32, AppError> {
 }
 
 pub fn help_unlock() -> String {
-    "Usage: ssq unlock [OPTIONS]\n   or: ssq unlock KEY_FILE ...\n\n    --passphrase-file FILE    Read the passphrase for the secret key from FILE\n".to_string()
+    "Usage: ssq unlock [OPTIONS]\n   or: ssq unlock KEY_FILE ...\n\n    --passphrase-file FILE    Unlock a password-protected secret key with the\n                             passphrase read from FILE.  The entire file\n                             content is used as the passphrase, including a\n                             trailing newline (like 'sq key generate\n                             --new-password-file').\n".to_string()
+}
+
+/// Reads the passphrase from a file.
+///
+/// Like `sq key generate --new-password-file`, the entire file
+/// content is the passphrase, including a trailing newline.  (This
+/// differs from `gpg --passphrase-file`, which uses only the first
+/// line; ssq keys live in the Sequoia keystore, so match `sq`.)
+fn read_passphrase_file(file: &str) -> Result<String, AppError> {
+    std::fs::read_to_string(file)
+        .map_err(|e| AppError::Error(format!("{}: unable to read passphrase file: {}", file, e)))
 }
 
 /// True if this repository was created by the original git-crypt
@@ -83,13 +94,7 @@ pub fn unlock(args: &[String]) -> Result<i32, AppError> {
         return Ok(2);
     }
     let passphrase: Option<String> = match passphrase_file {
-        Some(file) => {
-            let contents = std::fs::read_to_string(file).map_err(|e| {
-                AppError::Error(format!("{}: unable to read passphrase file: {}", file, e))
-            })?;
-            // Like gpg --passphrase-file: only the first line is used.
-            Some(contents.lines().next().unwrap_or("").to_string())
-        }
+        Some(file) => Some(read_passphrase_file(file)?),
         None => None,
     };
 
@@ -276,4 +281,46 @@ pub fn refresh(args: &[String]) -> Result<i32, AppError> {
         if encrypted_files.len() == 1 { "" } else { "s" }
     );
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_passphrase_file;
+
+    /// The entire file content is the passphrase, including a
+    /// trailing newline, like `sq key generate --new-password-file`.
+    #[test]
+    fn passphrase_file_uses_entire_content() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "ssq-test-passphrase-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        // A file written by `echo`/an editor ends with a newline; the
+        // newline is part of the passphrase.
+        let with_newline = dir.join("with-newline");
+        std::fs::write(&with_newline, "sekrit\n").map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_passphrase_file(&with_newline.to_string_lossy()).map_err(|e| format!("{:?}", e))?,
+            "sekrit\n"
+        );
+
+        // A file without a trailing newline (`printf '%s' ...`) is
+        // used verbatim.
+        let without_newline = dir.join("without-newline");
+        std::fs::write(&without_newline, "sekrit").map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_passphrase_file(&without_newline.to_string_lossy())
+                .map_err(|e| format!("{:?}", e))?,
+            "sekrit"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
 }

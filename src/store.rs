@@ -217,7 +217,7 @@ impl Store {
                     Ok(()) => unlocked_any = true,
                     Err(e) => {
                         last_error = Some(AppError::GpgError(format!(
-                            "cannot unlock {}: {}",
+                            "cannot unlock {}: {} (is the passphrase correct?)",
                             recipient, e
                         )));
                     }
@@ -282,6 +282,28 @@ impl Store {
                         .map_err(|e| AppError::GpgError(format!("cannot decrypt: {}", e)))?
                 }
                 None => {
+                    // For the softkeys backend an inaccessible key
+                    // means it is locked with a passphrase.  Say so
+                    // explicitly instead of dumping the keystore
+                    // error.
+                    let locked = e
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<sequoia_keystore::Error>())
+                        .map(|e| {
+                            matches!(
+                                e,
+                                sequoia_keystore::Error::InaccessibleDecryptionKey(_)
+                            )
+                        })
+                        .unwrap_or(false);
+                    if locked {
+                        return Err(AppError::GpgError(
+                            "cannot decrypt: the secret key is password-protected; \
+                             use 'ssq unlock --passphrase-file FILE' to provide \
+                             the passphrase"
+                                .to_string(),
+                        ));
+                    }
                     return Err(AppError::GpgError(format!("cannot decrypt: {}", e)));
                 }
             },
